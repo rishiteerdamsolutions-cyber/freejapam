@@ -1,0 +1,295 @@
+import { useCallback, useEffect, useRef } from 'react';
+import { DEITY_IDS, getDeity } from '../data/deities';
+import type { DeityId } from '../data/deities';
+import { shouldSuppressIncidentalAudio } from '../lib/authAudioGuard';
+import { matchSfxUrlCandidates, type MatchSfxSelection } from '../lib/matchSfx';
+
+let audioContext: AudioContext | null = null;
+
+function getAudioContext() {
+  if (!audioContext) {
+    audioContext = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+  }
+  return audioContext;
+}
+
+const DEITY_FREQUENCIES: Partial<Record<DeityId, number>> = {
+  rama: 392,
+  shiva: 440,
+  ganesh: 494,
+  surya: 523,
+  shakthi: 587,
+  krishna: 659,
+  shanmukha: 698,
+  venkateswara: 784,
+  hanuman: 415,
+  narasimha: 466,
+  lakshmi: 494,
+  durga: 523,
+  saraswati: 554,
+  ayyappan: 587,
+  jagannath: 622,
+  dattatreya: 659,
+  narayana: 740,
+  iskcon: 784,
+  guru: 830,
+  shani: 440,
+  rahu: 466,
+  ketu: 494,
+};
+
+function playDeityTone(ctx: AudioContext, deity: DeityId) {
+  const freq = DEITY_FREQUENCIES[deity] ?? 440;
+  const now = ctx.currentTime;
+  const osc1 = ctx.createOscillator();
+  const osc2 = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc1.connect(gain);
+  osc2.connect(gain);
+  gain.connect(ctx.destination);
+  osc1.frequency.value = freq;
+  osc2.frequency.value = freq * 1.5;
+  osc1.type = 'sine';
+  osc2.type = 'sine';
+  gain.gain.setValueAtTime(0.12, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+  osc1.start(now);
+  osc2.start(now);
+  osc1.stop(now + 0.3);
+  osc2.stop(now + 0.3);
+}
+
+/** Short placeholder tone for Shodashopachara tiles until per-step narration audio is added. */
+export function playPushpaUpacharaPlaceholder(stepIndex: number) {
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const base = 311;
+  const f = base * 1.059 ** (Math.max(0, stepIndex) % 28);
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(f, now);
+  gain.gain.setValueAtTime(0.12, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+  osc.start(now);
+  osc.stop(now + 0.26);
+}
+
+const mantraBuffers = new Map<DeityId, AudioBuffer>();
+let mantraLoadAttempted = false;
+
+async function preloadMantras() {
+  if (mantraLoadAttempted) return;
+  mantraLoadAttempted = true;
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') {
+    // decodeAudioData + playback are more reliable after resume
+    await ctx.resume().catch(() => {});
+  }
+  const deities: DeityId[] = DEITY_IDS;
+  for (const id of deities) {
+    try {
+      const d = getDeity(id);
+      const src = d.mantraAudio.startsWith('/') ? d.mantraAudio : '/' + d.mantraAudio;
+      const resp = await fetch(src);
+      const buf = await resp.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(buf);
+      mantraBuffers.set(id, decoded);
+    } catch {}
+  }
+}
+
+const activeSources: AudioBufferSourceNode[] = [];
+
+function playMantraAudio(deity: DeityId) {
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+
+  const buffer = mantraBuffers.get(deity);
+  if (buffer) {
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    source.buffer = buffer;
+    gain.gain.value = 0.8;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    source.start();
+    activeSources.push(source);
+    source.onended = () => {
+      const i = activeSources.indexOf(source);
+      if (i >= 0) activeSources.splice(i, 1);
+    };
+  } else {
+    const d = getDeity(deity);
+    const src = d.mantraAudio.startsWith('/') ? d.mantraAudio : '/' + d.mantraAudio;
+    const audio = new Audio(src);
+    audio.volume = 0.8;
+    audio.play().catch(() => playDeityTone(ctx, deity));
+  }
+}
+
+export function stopAllMantras() {
+  for (const s of activeSources) {
+    try { s.stop(); } catch {}
+  }
+  activeSources.length = 0;
+}
+
+const activeBonusAudios: HTMLAudioElement[] = [];
+let sfxSessionId = 0;
+
+function registerSfxAudio(audio: HTMLAudioElement) {
+  activeBonusAudios.push(audio);
+  audio.onended = () => {
+    const i = activeBonusAudios.indexOf(audio);
+    if (i >= 0) activeBonusAudios.splice(i, 1);
+  };
+}
+
+function playSfxPath(path: string, volume: number) {
+  const sessionAtStart = sfxSessionId;
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+  const audio = new Audio(path);
+  audio.volume = volume;
+  registerSfxAudio(audio);
+  audio.play().catch(() => {
+    if (sessionAtStart !== sfxSessionId) return;
+    const i = activeBonusAudios.indexOf(audio);
+    if (i >= 0) activeBonusAudios.splice(i, 1);
+  });
+}
+
+/** Try per-deity URLs in order until one plays (missing files fall through). */
+function playFirstAvailableUrl(urls: string[], volume: number) {
+  const sessionAtStart = sfxSessionId;
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+  const tryAt = (index: number) => {
+    if (sessionAtStart !== sfxSessionId) return;
+    if (index >= urls.length) return;
+    const path = urls[index]!;
+    const audio = new Audio(path);
+    audio.volume = volume;
+    const fail = () => {
+      if (sessionAtStart !== sfxSessionId) return;
+      const i = activeBonusAudios.indexOf(audio);
+      if (i >= 0) activeBonusAudios.splice(i, 1);
+      tryAt(index + 1);
+    };
+    audio.addEventListener('error', fail, { once: true });
+    registerSfxAudio(audio);
+    audio.play().catch(fail);
+  };
+  tryAt(0);
+}
+
+/**
+ * One shot per move: main clip from `public/sounds/{3,4,5}match-sounds/`,
+ * plus temple bells on 4-matches and conch (shank) on 5-matches.
+ */
+export function playMatchSfxSelection(sel: MatchSfxSelection | null) {
+  if (!sel || shouldSuppressIncidentalAudio()) return;
+  // Newest invoked match SFX always wins.
+  stopMatchBonusAudio();
+  const urls = matchSfxUrlCandidates(sel.deity, sel.tier);
+  playFirstAvailableUrl(urls, 0.72);
+  if (sel.tier === 4) {
+    playSfxPath('/sounds/temple-bells.mp3', 0.38);
+  } else if (sel.tier === 5) {
+    playSfxPath('/sounds/conch.mp3', 0.44);
+  }
+}
+
+export function stopMatchBonusAudio() {
+  sfxSessionId++;
+  for (const a of activeBonusAudios) {
+    try {
+      a.pause();
+      a.currentTime = 0;
+    } catch {}
+  }
+  activeBonusAudios.length = 0;
+}
+
+/**
+ * Call this from a direct user gesture (pointer down / click) to unlock audio on iOS/Safari.
+ * After priming, matches can reliably play mantras even if triggered from effects/timers.
+ */
+export function primeAudio() {
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  // Kick off preload in background (non-blocking)
+  preloadMantras().catch(() => {});
+}
+
+let bgMusicAudio: HTMLAudioElement | null = null;
+
+function startBgMusic(volume: number) {
+  if (bgMusicAudio) return;
+  bgMusicAudio = new Audio('/sounds/background.mp3');
+  bgMusicAudio.loop = true;
+  bgMusicAudio.volume = volume;
+  bgMusicAudio.play().catch(() => {});
+}
+
+function stopBgMusic() {
+  if (bgMusicAudio) {
+    bgMusicAudio.pause();
+    bgMusicAudio = null;
+  }
+}
+
+export function useSound(bgMusicEnabled: boolean, bgMusicVolume = 0.25) {
+  const bgStarted = useRef(false);
+
+  useEffect(() => {
+    if (!bgMusicEnabled) {
+      stopBgMusic();
+      bgStarted.current = false;
+      return;
+    }
+    if (!bgStarted.current) {
+      startBgMusic(bgMusicVolume);
+      bgStarted.current = true;
+    }
+    return () => {
+      stopBgMusic();
+      bgStarted.current = false;
+    };
+  }, [bgMusicEnabled, bgMusicVolume]);
+
+  useEffect(() => {
+    if (bgMusicAudio) {
+      bgMusicAudio.volume = bgMusicVolume;
+    }
+  }, [bgMusicVolume]);
+
+  useEffect(() => {
+    preloadMantras();
+  }, []);
+
+  const playMantra = useCallback((deity: DeityId) => {
+    try {
+      playMantraAudio(deity);
+    } catch {
+      playDeityTone(getAudioContext(), deity);
+    }
+  }, []);
+
+  const playMatchSfx = useCallback((sel: MatchSfxSelection | null) => {
+    playMatchSfxSelection(sel);
+  }, []);
+
+  return { playMantra, playMatchSfx };
+}
